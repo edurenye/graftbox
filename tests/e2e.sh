@@ -27,7 +27,8 @@ volumes:
 YAML
 cp "$ROOT/tests/compose.sidecar.yaml" "$SCRATCH/compose.docker.yaml"
 
-export PGID=1202 GRAFTBOX_DIR="$ROOT"
+# Collect deleted checkouts at once, instead of after a day.
+export PGID=1202 GRAFTBOX_DIR="$ROOT" GRAFTBOX_GC_MINUTES=0
 unset COMPOSE_PROFILES COMPOSE_FILE
 compose() {
   docker compose --env-file /dev/null --project-directory "$SCRATCH" -p "$PROJECT" \
@@ -122,7 +123,40 @@ for service in t3code docker; do
   passed "same addresses after restarting $service"
 done
 
-agent "cd $TREE && graftbox rm && [ \"\$(graftbox status | wc -l)\" = 2 ]"
-passed 'rm removes one environment'
+state() { agent "graftbox status | awk -v path=$1 '\$NF == path { print \$2 }'"; }
+
+agent "cd $TREE && graftbox stop"
+[ "$(state $TREE)" = stopped ] || fail 'stop did not stop'
+agent "cd $TREE && docker start web >/dev/null"
+[ "$(state $TREE)" = running ] || fail 'a docker command did not start it again'
+passed 'stop keeps the data; the next command starts it again'
+
+agent "cd $TREE && (graftbox exec -- sleep 20 >/dev/null 2>&1 &) && sleep 3 && graftbox stop 2>/dev/null"
+[ "$(state $TREE)" = busy ] || fail 'a busy environment was stopped'
+if agent "cd $MAIN && graftbox stop && GRAFTBOX_MAX_ENVS=1 GRAFTBOX_EVICT_AFTER_MINUTES=0 graftbox up" >/dev/null 2>&1; then
+  fail 'the cap was exceeded while the only slot was busy'
+fi
+sleep 20
+passed 'a busy environment is neither stopped nor evicted'
+
+agent "cd $MAIN && GRAFTBOX_MAX_ENVS=1 GRAFTBOX_EVICT_AFTER_MINUTES=0 graftbox up" >/dev/null 2>&1
+[ "$(state $TREE)" = stopped ] && [ "$(state $MAIN)" = running ] || fail 'the idle one was not evicted'
+passed 'at the cap, the idle environment makes room'
+
+agent 'graftbox status --size' | grep -E '[0-9](k|M|G)B' >/dev/null || fail 'no size'
+passed 'status shows disk use'
+
+agent 'touch -d "1 day ago" ~/.local/state/graftbox/*/used'
+eventually "sleep 15; [ \"\$(graftbox status | awk -v path=$MAIN '\$NF == path { print \$2 }')\" = stopped ]"
+passed 'the keeper stops idle environments'
+
+agent "cd $MAIN && git worktree remove --force $TREE"
+eventually "sleep 15; ! graftbox status | grep -q feature-1"
+agent '[ "$(docker -H unix:///run/t3-docker/docker.sock volume ls -q --filter label=graftbox.id | wc -l)" = 1 ]
+  [ "$(ls /run/t3-docker/envs | wc -l)" = 1 ]'
+passed 'the keeper removes the environment of a deleted worktree'
+
+agent "cd $MAIN && graftbox rm && [ \"\$(graftbox status | wc -l)\" = 1 ]"
+passed 'rm removes an environment'
 
 printf '\ngraftbox acceptance passed.\n'

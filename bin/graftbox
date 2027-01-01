@@ -12,6 +12,10 @@ WORKTREES=${GRAFTBOX_WORKTREES:-${T3CODE_HOME:-/home/t3/.t3}/worktrees}
 SUBNET=${GRAFTBOX_SUBNET:-10.213.0.0/24}
 IMAGE=${GRAFTBOX_IMAGE:-docker:29-dind}
 NETWORK=graftbox
+MAX=${GRAFTBOX_MAX_ENVS:-3}
+IDLE_MINUTES=${GRAFTBOX_IDLE_MINUTES:-240}
+EVICT_MINUTES=${GRAFTBOX_EVICT_AFTER_MINUTES:-10}
+GC_MINUTES=${GRAFTBOX_GC_MINUTES:-1440}
 
 die() { printf 'graftbox: %s\n' "$*" >&2; exit 2; }
 
@@ -21,8 +25,11 @@ usage: graftbox <command>
   up                 start this checkout's environment
   exec -- CMD...     run CMD against it
   host               print its IP address
-  status             list environments
+  root               print the checkout this folder belongs to
+  stop [--force]     stop it, keeping its data
+  status [--size]    list environments
   rm [PATH|ID]       delete an environment and its data
+  gc                 delete environments whose checkout is gone
 EOF
 }
 
@@ -141,6 +148,44 @@ create() {
 
 ready() { (unset DOCKER_CONTEXT; DOCKER_HOST="unix://$SOCKETS/$ID/docker.sock" "$DOCKER" version >/dev/null 2>&1); }
 
+# Minutes since a file was modified; a missing file is infinitely old.
+age() {
+  modified=$(stat -c %Y "$1" 2>/dev/null) || modified=0
+  echo $((($(date +%s) - modified) / 60))
+}
+
+# A running command holds a shared lock on the environment it uses.
+in_use() {
+  [ -e "$STATE/$1/lock" ] || return 1
+  if (flock -n -x 7) 7<"$STATE/$1/lock"; then return 1; fi
+}
+
+stop_env() { shared stop -t 30 "graftbox-$1" >/dev/null; }
+
+running_ids() { shared ps --filter label=graftbox.id --format '{{.Label "graftbox.id"}}'; }
+
+# Stop the least recently used idle environments until one more fits.
+make_room() {
+  while :; do
+    ids=$(running_ids)
+    [ "$(printf '%s' "$ids" | grep -c .)" -ge "$MAX" ] || return 0
+    oldest= oldest_age=-1
+    for id in $ids; do
+      if in_use "$id"; then continue; fi
+      minutes=$(age "$STATE/$id/used")
+      if [ "$minutes" -ge "$EVICT_MINUTES" ] && [ "$minutes" -gt "$oldest_age" ]; then
+        oldest=$id oldest_age=$minutes
+      fi
+    done
+    if [ -z "$oldest" ]; then
+      cmd_status >&2
+      die "$MAX environments are already in use (GRAFTBOX_MAX_ENVS). Stop one with: graftbox stop --force ID"
+    fi
+    printf 'graftbox: stopping the idle environment of %s to make room\n' "$(cat "$STATE/$oldest/path" 2>/dev/null)" >&2
+    stop_env "$oldest"
+  done
+}
+
 # Start the environment of ROOT. Leaves a shared lock on it held on fd 8, which
 # whatever we exec inherits: an environment with a holder is in use.
 ensure() {
@@ -150,9 +195,9 @@ ensure() {
   ensure_network
   case $(running "$ID") in
     true) ;;
-    absent) create ;;
+    absent) make_room; create ;;
     # Recreated, so a changed image or setting applies. Its data is in the volume.
-    *) shared rm "graftbox-$ID" >/dev/null; create ;;
+    *) make_room; shared rm "graftbox-$ID" >/dev/null; create ;;
   esac
 
   tries=0
@@ -197,13 +242,102 @@ remove_env() {
   rm -rf "${STATE:?}/$1"
 }
 
-cmd_rm() {
+# Sets ID from an argument (an ID or a folder) or from the current directory.
+select_env() {
   if [ -n "${1:-}" ] && [ -d "$STATE/$1" ]; then
     ID=$1
   else
     if [ -n "${1:-}" ]; then cd "$1" || die "no such environment or folder: $1"; fi
     require_checkout
   fi
+}
+
+cmd_stop() {
+  force=
+  if [ "${1:-}" = --force ]; then force=1; shift; fi
+  select_env "${1:-}"
+  [ -d "$STATE/$ID" ] || return 0
+  lock_all
+  if [ "$(running "$ID")" = true ]; then
+    if [ -z "$force" ] && in_use "$ID"; then
+      # Not a failure: a settle hook must not report one.
+      echo 'graftbox: left running, a command is using it (--force to stop anyway)' >&2
+    else
+      stop_env "$ID"
+    fi
+  fi
+  unlock_all
+}
+
+# Every ID that has state, a container or a volume.
+all_ids() {
+  {
+    for dir in "$STATE"/*/; do [ ! -d "$dir" ] || basename "$dir"; done
+    shared ps -a --filter label=graftbox.id --format '{{.Label "graftbox.id"}}'
+    shared volume ls --filter label=graftbox.id --format '{{.Label "graftbox.id"}}'
+  } | sort -u
+}
+
+# Gone means deleted, not unmounted: an empty or missing shared root proves nothing.
+checkout_gone() {
+  [ -n "$1" ] && [ ! -e "$1" ] || return 1
+  ifs=$IFS; IFS=:
+  for root in $ROOTS; do
+    case $1 in
+      "$root"/*) IFS=$ifs; [ -n "$(ls -A "$root" 2>/dev/null)" ]; return ;;
+    esac
+  done
+  IFS=$ifs
+  return 1
+}
+
+# The caller holds the global lock.
+collect() {
+  for id in $(all_ids); do
+    path=$(cat "$STATE/$id/path" 2>/dev/null) ||
+      path=$(shared volume inspect -f '{{index .Labels "graftbox.path"}}' "graftbox-$id" 2>/dev/null) || continue
+    if ! checkout_gone "$path"; then
+      rm -f "$STATE/$id/missing"
+      continue
+    fi
+    if [ ! -e "$STATE/$id/missing" ]; then
+      if [ ! -d "$STATE/$id" ]; then
+        mkdir -p "$STATE/$id"
+        chown "$(stat -c %u:%g "$STATE")" "$STATE/$id"
+      fi
+      : >"$STATE/$id/missing"
+    fi
+    # T3 can remove a worktree and restore it later, so wait before deleting.
+    if [ "$(age "$STATE/$id/missing")" -ge "$GC_MINUTES" ] && ! in_use "$id"; then
+      printf 'graftbox: removing the environment of the deleted checkout %s\n' "$path" >&2
+      remove_env "$id"
+    fi
+  done
+}
+
+cmd_gc() { lock_all; collect; unlock_all; }
+
+# The keeper's periodic work: stop idle environments, then collect.
+cmd_maintain() {
+  # Only `up` creates state, as the t3 user; before that there is nothing to do.
+  [ -e "$STATE/lock" ] || return 0
+  exec 9<"$STATE/lock"
+  flock 9
+  for id in $(running_ids); do
+    [ -d "$STATE/$id" ] || continue
+    if in_use "$id"; then
+      touch "$STATE/$id/used"
+    elif [ "$IDLE_MINUTES" -gt 0 ] && [ "$(age "$STATE/$id/used")" -ge "$IDLE_MINUTES" ]; then
+      printf 'graftbox: stopping the idle environment of %s\n' "$(cat "$STATE/$id/path")" >&2
+      stop_env "$id"
+    fi
+  done
+  collect
+  unlock_all
+}
+
+cmd_rm() {
+  select_env "${1:-}"
   [ -d "$STATE/$ID" ] || die "no environment here"
   lock_all
   remove_env "$ID"
@@ -211,16 +345,21 @@ cmd_rm() {
 }
 
 cmd_status() {
-  printf '%-14s%-9s%-16s%s\n' ID STATE ADDRESS CHECKOUT
+  sizes=
+  if [ "${1:-}" = --size ]; then
+    sizes=$(shared system df -v --format '{{range .Volumes}}{{println .Name .Size}}{{end}}')
+  fi
+  printf '%-14s%-9s%-16s%-10s%s\n' ID STATE ADDRESS SIZE CHECKOUT
   for dir in "$STATE"/*/; do
     [ -r "$dir/path" ] || continue
     id=$(basename "$dir")
     case $(running "$id") in
-      true) state=running ;;
+      true) state=running; if in_use "$id"; then state=busy; fi ;;
       absent) state=absent ;;
       *) state=stopped ;;
     esac
-    printf '%-14s%-9s%-16s%s\n' "$id" "$state" "$(cat "$dir/ip" 2>/dev/null || echo -)" "$(cat "$dir/path")"
+    size=$(printf '%s\n' "$sizes" | awk -v name="graftbox-$id" '$1 == name { print $2 }')
+    printf '%-14s%-9s%-16s%-10s%s\n' "$id" "$state" "$(cat "$dir/ip" 2>/dev/null || echo -)" "${size:--}" "$(cat "$dir/path")"
   done
 }
 
@@ -235,8 +374,12 @@ case $command in
   up) require_checkout; ensure; printf '%s is ready at %s\n' "$ROOT" "$IP" ;;
   exec) cmd_exec "$@" ;;
   host) require_checkout; ensure; printf '%s\n' "$IP" ;;
-  status) cmd_status ;;
+  stop) cmd_stop "$@" ;;
+  root) require_checkout; printf '%s\n' "$ROOT" ;;
+  status) cmd_status "$@" ;;
   rm) cmd_rm "$@" ;;
+  gc) cmd_gc ;;
+  maintain) cmd_maintain ;;
   -h|--help|help|'') usage ;;
   *) usage >&2; exit 2 ;;
 esac

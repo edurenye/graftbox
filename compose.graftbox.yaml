@@ -4,6 +4,10 @@
 x-graftbox-env: &graftbox-env
   GRAFTBOX_SUBNET: ${GRAFTBOX_SUBNET:-10.213.0.0/24}
   GRAFTBOX_IMAGE: ${GRAFTBOX_IMAGE:-${T3_DOCKER_IMAGE:-docker:29-dind}}
+  GRAFTBOX_MAX_ENVS: ${GRAFTBOX_MAX_ENVS:-3}
+  GRAFTBOX_IDLE_MINUTES: ${GRAFTBOX_IDLE_MINUTES:-240}
+  GRAFTBOX_EVICT_AFTER_MINUTES: ${GRAFTBOX_EVICT_AFTER_MINUTES:-10}
+  GRAFTBOX_GC_MINUTES: ${GRAFTBOX_GC_MINUTES:-1440}
 
 services:
   t3code:
@@ -26,6 +30,10 @@ services:
       <<: *graftbox-env
     volumes:
       - ${GRAFTBOX_DIR:-./graftbox}:/opt/graftbox:ro
+      - t3-docker-run:/run/t3-docker:ro
+      # State, and the checkouts, to see which were deleted.
+      - t3-home:/home/t3
+      - ${T3_WORKSPACE_HOST:-./workspace}:/workspace:ro
     logging:
       driver: json-file
       options:
