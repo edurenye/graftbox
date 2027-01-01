@@ -41,7 +41,7 @@ compose() {
 agent() { compose exec -T -u t3 t3code bash -lceu "$1"; }
 
 # Enough to tell where a packet stopped.
-diagnose() {
+  if [ "$result" -ne 0 ]; then compose logs --tail 60 >&2; fi
   set +e
   echo '--- versions'; docker version --format 'host engine {{.Server.Version}}'; uname -r
   echo '--- host bridge filtering'; cat /proc/sys/net/bridge/bridge-nf-call-iptables
@@ -61,7 +61,7 @@ diagnose() {
 
 cleanup() {
   local result=$?
-  if [ "$result" -ne 0 ]; then compose logs --tail 20 >&2; diagnose >&2; fi
+  if [ "$result" -ne 0 ]; then compose logs --tail 60 >&2; fi
   compose down -v --timeout 45 >/dev/null 2>&1 || true
   docker run --rm -v "$SCRATCH:/scratch" --entrypoint /bin/rm "$IMAGE" -rf /scratch/workspace >/dev/null 2>&1 || true
   rm -rf "$SCRATCH"
