@@ -16,6 +16,7 @@ MAX=${GRAFTBOX_MAX_ENVS:-3}
 IDLE_MINUTES=${GRAFTBOX_IDLE_MINUTES:-240}
 EVICT_MINUTES=${GRAFTBOX_EVICT_AFTER_MINUTES:-10}
 GC_MINUTES=${GRAFTBOX_GC_MINUTES:-1440}
+PORT_FIRST=${GRAFTBOX_PORT_FIRST:-20000}
 
 die() { printf 'graftbox: %s\n' "$*" >&2; exit 2; }
 
@@ -26,6 +27,7 @@ usage: graftbox <command>
   exec -- CMD...     run CMD against it
   host               print its IP address
   root               print the checkout this folder belongs to
+  ports              print the first of this checkout's 10 reserved ports
   stop [--force]     stop it, keeping its data
   status [--size]    list environments
   rm [PATH|ID]       delete an environment and its data
@@ -106,6 +108,29 @@ running() {
   found=$(shared inspect -f '{{.State.Running}}' "graftbox-$1" 2>/dev/null) || found=absent
   printf '%s\n' "$found"
 }
+
+# Give ROOT a block of 10 ports, for servers run directly in t3code.
+reserve_ports() {
+  [ ! -s "$STATE/$ID/ports" ] || return 0
+  taken=" $(cat "$STATE"/*/ports 2>/dev/null | tr '\n' ' ') "
+  port=$PORT_FIRST
+  # Stay below the kernel's ephemeral range.
+  while [ "$port" -le 32750 ]; do
+    case $taken in
+      *" $port "*) port=$((port + 10)) ;;
+      *) printf '%s\n' "$port" >"$STATE/$ID/ports"; return 0 ;;
+    esac
+  done
+  die "no free port block"
+}
+
+record() {
+  mkdir -p "$STATE/$ID"
+  printf '%s\n' "$ROOT" >"$STATE/$ID/path"
+  reserve_ports
+}
+
+cmd_ports() { require_checkout; lock_all; record; unlock_all; cat "$STATE/$ID/ports"; }
 
 # The address kept for this checkout, or the lowest one no environment has.
 address() {
@@ -190,8 +215,7 @@ make_room() {
 # whatever we exec inherits: an environment with a holder is in use.
 ensure() {
   lock_all
-  mkdir -p "$STATE/$ID"
-  printf '%s\n' "$ROOT" >"$STATE/$ID/path"
+  record
   ensure_network
   case $(running "$ID") in
     true) ;;
@@ -228,6 +252,8 @@ cmd_exec() {
   unset DOCKER_CONTEXT
   export DOCKER_HOST="unix://$SOCKETS/$ID/docker.sock"
   export GRAFTBOX_ID="$ID" T3_ENV_HOST="$IP"
+  GRAFTBOX_PORT_BASE=$(cat "$STATE/$ID/ports")
+  export GRAFTBOX_PORT_BASE
   export TESTCONTAINERS_HOST_OVERRIDE="$IP"
   export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock
   exec "$@"
@@ -375,6 +401,7 @@ case $command in
   exec) cmd_exec "$@" ;;
   host) require_checkout; ensure; printf '%s\n' "$IP" ;;
   stop) cmd_stop "$@" ;;
+  ports) cmd_ports ;;
   root) require_checkout; printf '%s\n' "$ROOT" ;;
   status) cmd_status "$@" ;;
   rm) cmd_rm "$@" ;;

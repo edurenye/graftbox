@@ -36,6 +36,13 @@ is 'a multi-repo thread is one checkout' "$(box "$GRAFTBOX_WORKTREES/shop/thread
 is 'a plain folder has no checkout' "$(box "$SCRATCH/ws/plain" root)" 'exit 2'
 is 'a repository outside the shared paths is left alone' "$(box "$SCRATCH/outside" exec -- echo direct)" direct
 
+# Port blocks are stable and do not overlap.
+main_ports="$(box "$SCRATCH/ws/app" ports)"
+is 'the first checkout gets the first block' "$main_ports" 20000
+is 'and keeps it' "$(box "$SCRATCH/ws/app/src" ports)" 20000
+is 'another gets the next one' "$(box "$GRAFTBOX_WORKTREES/shop/thread-1" ports)" 20010
+rm -rf "${GRAFTBOX_STATE:?}"
+
 # Which commands the shim routes.
 shim() { : >"$CALLS"; out="$("$ROOT/shim/docker" "$@")"; [ "$out" = routed ] && echo routed || echo direct; }
 for args in ps 'compose up' 'run -p 1:1 x' '--debug ps' '--config /c build .' 'info'; do
