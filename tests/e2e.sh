@@ -120,6 +120,14 @@ eventually "[ \"\$(curl -fsS --max-time 3 http://$main_ip:8080)\" = main ]"
 eventually "[ \"\$(curl -fsS --max-time 3 http://$tree_ip:8080)\" = feature ]"
 passed 'each is reachable from T3 Code and serves its own files'
 
+# Daemons hand out the same private ranges, so a network inside an environment
+# can cover t3code's own. Replies must still find their way back.
+for subnet in $(agent "ip -4 route | awk '\$1 ~ /\\// && \$1 != \"10.213.0.0/24\" { print \$1 }'"); do
+  agent "cd $MAIN && docker network create --subnet $subnet clash-\$(echo $subnet | tr ./ --)" >/dev/null
+done
+eventually "[ \"\$(curl -fsS --max-time 3 http://$main_ip:8080)\" = main ]"
+passed 'a network inside an environment may overlap t3code'"'"'s own'
+
 agent "cd $MAIN && [ \"\$(docker ps --format '{{.Names}}')\" = web ]
   cd /tmp && [ -z \"\$(docker ps --format '{{.Names}}' | grep -x web)\" ]"
 passed 'the directory picks the daemon; elsewhere it is the shared one'

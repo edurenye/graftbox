@@ -66,6 +66,10 @@ curl "http://$(graftbox host):8080"
 several repositories is one checkout. Elsewhere, `docker` uses the sidecar's
 own daemon, as before.
 
+Environments see requests from T3 Code as coming from the sidecar, not from T3
+Code's own address. This lets a Compose network inside an environment use the
+same IP range as your T3 Code network without cutting it off.
+
 ## With T3 Code
 
 - [`examples/t3.json`](examples/t3.json) starts the environment when a worktree
@@ -123,7 +127,7 @@ volumes.**
 docker compose exec -T docker sh <<'SCRIPT'
 docker ps -aq --filter label=graftbox.id --filter status=running | xargs -r docker stop
 docker ps -aq --filter label=graftbox.id | xargs -r docker rm
-docker rm -f graftbox-mirror 2>/dev/null || true
+docker rm -f graftbox-mirror graftbox-nat 2>/dev/null || true
 docker volume ls -q --filter name=graftbox | xargs -r docker volume rm
 docker network rm graftbox
 SCRIPT
