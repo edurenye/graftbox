@@ -40,9 +40,27 @@ compose() {
 # A login shell, as T3 Code's terminals and agents get.
 agent() { compose exec -T -u t3 t3code bash -lceu "$1"; }
 
+# Enough to tell where a packet stopped.
+diagnose() {
+  set +e
+  echo '--- versions'; docker version --format 'host engine {{.Server.Version}}'; uname -r
+  echo '--- host bridge filtering'; cat /proc/sys/net/bridge/bridge-nf-call-iptables
+  echo '--- services'; compose ps -a
+  echo '--- keeper'; compose logs --tail 20 graftbox-keeper
+  echo '--- t3code routes'; compose exec -T t3code sh -c 'ip route; getent hosts docker'
+  echo '--- sidecar'
+  compose exec -T docker sh -c 'ip -o addr; ip route; cat /proc/sys/net/ipv4/ip_forward
+    iptables -vnL FORWARD; iptables -vnL DOCKER-USER; iptables -vnL DOCKER-FORWARD; iptables -vnL DOCKER
+    iptables -t raw -vnL PREROUTING; iptables -t nat -vnL POSTROUTING
+    docker ps -a --format "{{.Names}} {{.Status}}"'
+  # Answers here but not in t3code mean the hop between t3code and the sidecar is at fault.
+  echo '--- environments, asked from the sidecar'
+  compose exec -T docker sh -c 'for ip in 10.213.0.10 10.213.0.11; do echo "$ip: $(wget -qO- -T 3 http://$ip:8080 2>&1)"; done'
+}
+
 cleanup() {
   local result=$?
-  if [ "$result" -ne 0 ]; then compose logs --tail 60 >&2 || true; fi
+  if [ "$result" -ne 0 ]; then compose logs --tail 20 >&2; diagnose >&2; fi
   compose down -v --timeout 45 >/dev/null 2>&1 || true
   docker run --rm -v "$SCRATCH:/scratch" --entrypoint /bin/rm "$IMAGE" -rf /scratch/workspace >/dev/null 2>&1 || true
   rm -rf "$SCRATCH"
