@@ -1,0 +1,242 @@
+#!/bin/sh
+# graftbox: one Docker daemon per Git checkout, nested in the DinD sidecar.
+# POSIX sh: it runs in t3code (dash) and in the keeper (busybox ash).
+set -eu
+
+STATE=${GRAFTBOX_STATE:-/home/t3/.local/state/graftbox}
+DOCKER=${GRAFTBOX_DOCKER:-/usr/local/bin/docker}
+SHARED=${GRAFTBOX_SHARED_SOCKET:-/run/t3-docker/docker.sock}
+SOCKETS=${GRAFTBOX_SOCKETS:-/run/t3-docker/envs}
+ROOTS=${GRAFTBOX_ROOTS:-/workspace:/home/t3}
+WORKTREES=${GRAFTBOX_WORKTREES:-${T3CODE_HOME:-/home/t3/.t3}/worktrees}
+SUBNET=${GRAFTBOX_SUBNET:-10.213.0.0/24}
+IMAGE=${GRAFTBOX_IMAGE:-docker:29-dind}
+NETWORK=graftbox
+
+die() { printf 'graftbox: %s\n' "$*" >&2; exit 2; }
+
+usage() {
+  cat <<'EOF'
+usage: graftbox <command>
+  up                 start this checkout's environment
+  exec -- CMD...     run CMD against it
+  host               print its IP address
+  status             list environments
+  rm [PATH|ID]       delete an environment and its data
+EOF
+}
+
+# The sidecar's own daemon, which hosts the environments.
+shared() { (unset DOCKER_CONTEXT; DOCKER_HOST="unix://$SHARED" "$DOCKER" "$@"); }
+
+# Prints the checkout that owns the current directory.
+# Returns 1 outside any checkout graftbox manages, 2 if it cannot tell.
+checkout_root() {
+  dir=$(pwd -P) || return 2
+  worktrees=$(cd "$WORKTREES" 2>/dev/null && pwd -P) || worktrees=$WORKTREES
+  # T3 worktrees: <repo>/<thread> is one environment, even with several repositories.
+  case $dir in
+    "$worktrees"/*/*)
+      rel=${dir#"$worktrees"/}
+      rest=${rel#*/}
+      printf '%s\n' "$worktrees/${rel%%/*}/${rest%%/*}"
+      return 0 ;;
+  esac
+
+  probe=$dir
+  while [ ! -e "$probe/.git" ]; do
+    [ "$probe" != / ] || return 1
+    probe=$(dirname "$probe")
+  done
+  top=$(git -C "$probe" rev-parse --show-toplevel) || return 2
+  while :; do
+    super=$(git -C "$top" rev-parse --show-superproject-working-tree) || return 2
+    [ -n "$super" ] || break
+    top=$super
+  done
+
+  # Only paths the daemons share can be bind mounted.
+  ifs=$IFS; IFS=:
+  for root in $ROOTS; do
+    case $top/ in "$root"/*) IFS=$ifs; printf '%s\n' "$top"; return 0 ;; esac
+  done
+  IFS=$ifs
+  return 1
+}
+
+# Sets ROOT and ID, or returns 1 outside a checkout.
+identify() {
+  rc=0
+  ROOT=$(checkout_root) || rc=$?
+  case $rc in
+    0) ID=$(printf '%s' "$ROOT" | sha256sum | cut -c1-12) ;;
+    1) return 1 ;;
+    *) die "cannot identify the Git checkout here" ;;
+  esac
+}
+
+lock_all() {
+  mkdir -p "$STATE"
+  exec 9>>"$STATE/lock"
+  flock 9
+}
+unlock_all() { exec 9>&-; }
+
+ensure_network() {
+  current=$(shared network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$NETWORK" 2>/dev/null) || current=
+  if [ -n "$current" ]; then
+    [ "$current" = "$SUBNET" ] ||
+      die "network $NETWORK uses $current, not $SUBNET; remove the environments and that network to change it"
+    return 0
+  fi
+  # nat-unprotected lets t3code reach the environments directly. Needs Engine 28+.
+  shared network create --subnet "$SUBNET" \
+    -o com.docker.network.bridge.gateway_mode_ipv4=nat-unprotected "$NETWORK" >/dev/null
+}
+
+# true, false or absent. inspect prints a blank line for a missing container.
+running() {
+  found=$(shared inspect -f '{{.State.Running}}' "graftbox-$1" 2>/dev/null) || found=absent
+  printf '%s\n' "$found"
+}
+
+# The address kept for this checkout, or the lowest one no environment has.
+address() {
+  if [ -r "$STATE/$ID/ip" ]; then cat "$STATE/$ID/ip"; return 0; fi
+  prefix=${SUBNET%.*}
+  taken=" $(cat "$STATE"/*/ip 2>/dev/null | tr '\n' ' ') "
+  n=10
+  while [ "$n" -le 250 ]; do
+    case $taken in
+      *" $prefix.$n "*) n=$((n + 1)) ;;
+      *) printf '%s\n' "$prefix.$n"; return 0 ;;
+    esac
+  done
+  die "no free address in $SUBNET"
+}
+
+create() {
+  ip=$(address)
+  printf '%s\n' "$ip" >"$STATE/$ID/ip"
+  shared volume create --label "graftbox.id=$ID" --label "graftbox.path=$ROOT" "graftbox-$ID" >/dev/null
+
+  set -- run -d --name "graftbox-$ID" --privileged --restart unless-stopped \
+    --network "$NETWORK" --ip "$ip" \
+    --label "graftbox.id=$ID" --label "graftbox.path=$ROOT" \
+    --log-opt max-size=10m --log-opt max-file=3 \
+    -e DOCKER_TLS_CERTDIR= \
+    -v "graftbox-$ID:/var/lib/docker" \
+    -v "$SOCKETS/$ID:$SOCKETS/$ID"
+  # Bind mount sources are resolved by the daemon, so the paths must match.
+  ifs=$IFS; IFS=:
+  for root in $ROOTS; do set -- "$@" -v "$root:$root"; done
+  IFS=$ifs
+  # The socket has the same path in and outside the environment, so tools that
+  # mount $DOCKER_HOST's socket into a container (act, Testcontainers) find it.
+  shared "$@" "$IMAGE" dockerd \
+    --host=unix:///var/run/docker.sock \
+    --host="unix://$SOCKETS/$ID/docker.sock" \
+    --group="$(id -g)" >/dev/null
+}
+
+ready() { (unset DOCKER_CONTEXT; DOCKER_HOST="unix://$SOCKETS/$ID/docker.sock" "$DOCKER" version >/dev/null 2>&1); }
+
+# Start the environment of ROOT. Leaves a shared lock on it held on fd 8, which
+# whatever we exec inherits: an environment with a holder is in use.
+ensure() {
+  lock_all
+  mkdir -p "$STATE/$ID"
+  printf '%s\n' "$ROOT" >"$STATE/$ID/path"
+  ensure_network
+  case $(running "$ID") in
+    true) ;;
+    absent) create ;;
+    # Recreated, so a changed image or setting applies. Its data is in the volume.
+    *) shared rm "graftbox-$ID" >/dev/null; create ;;
+  esac
+
+  tries=0
+  until ready; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 120 ]; then
+      shared logs --tail 20 "graftbox-$ID" >&2 || true
+      die "the environment for $ROOT did not start"
+    fi
+    sleep 0.5
+  done
+
+  touch "$STATE/$ID/used"
+  exec 8>>"$STATE/$ID/lock"
+  flock -s 8
+  unlock_all
+  IP=$(cat "$STATE/$ID/ip")
+}
+
+require_checkout() { identify || die "not inside a Git checkout under $ROOTS"; }
+
+cmd_exec() {
+  [ "${1:-}" != -- ] || shift
+  [ "$#" -gt 0 ] || die "usage: graftbox exec -- CMD..."
+  # Elsewhere, commands keep using the shared daemon.
+  identify || exec "$@"
+  ensure
+  unset DOCKER_CONTEXT
+  export DOCKER_HOST="unix://$SOCKETS/$ID/docker.sock"
+  export GRAFTBOX_ID="$ID" T3_ENV_HOST="$IP"
+  export TESTCONTAINERS_HOST_OVERRIDE="$IP"
+  export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock
+  exec "$@"
+}
+
+# Delete one environment. The caller holds the global lock.
+remove_env() {
+  shared rm -f "graftbox-$1" >/dev/null 2>&1 || true
+  shared volume rm "graftbox-$1" >/dev/null 2>&1 || true
+  # t3code mounts the socket directory read-only; the daemon does not.
+  shared run --rm --network none --entrypoint rm -v "$SOCKETS:/envs" "$IMAGE" -rf "/envs/$1" >/dev/null 2>&1 || true
+  rm -rf "${STATE:?}/$1"
+}
+
+cmd_rm() {
+  if [ -n "${1:-}" ] && [ -d "$STATE/$1" ]; then
+    ID=$1
+  else
+    if [ -n "${1:-}" ]; then cd "$1" || die "no such environment or folder: $1"; fi
+    require_checkout
+  fi
+  [ -d "$STATE/$ID" ] || die "no environment here"
+  lock_all
+  remove_env "$ID"
+  unlock_all
+}
+
+cmd_status() {
+  printf '%-14s%-9s%-16s%s\n' ID STATE ADDRESS CHECKOUT
+  for dir in "$STATE"/*/; do
+    [ -r "$dir/path" ] || continue
+    id=$(basename "$dir")
+    case $(running "$id") in
+      true) state=running ;;
+      absent) state=absent ;;
+      *) state=stopped ;;
+    esac
+    printf '%-14s%-9s%-16s%s\n' "$id" "$state" "$(cat "$dir/ip" 2>/dev/null || echo -)" "$(cat "$dir/path")"
+  done
+}
+
+# `docker exec` runs as root; state and environments belong to the t3 user.
+if [ "$(id -u)" = 0 ] && [ -z "${GRAFTBOX_KEEPER:-}" ] && command -v gosu >/dev/null 2>&1 && id t3 >/dev/null 2>&1; then
+  exec gosu t3 "$0" "$@"
+fi
+
+command=${1:-}
+[ "$#" -eq 0 ] || shift
+case $command in
+  up) require_checkout; ensure; printf '%s is ready at %s\n' "$ROOT" "$IP" ;;
+  exec) cmd_exec "$@" ;;
+  host) require_checkout; ensure; printf '%s\n' "$IP" ;;
+  status) cmd_status ;;
+  rm) cmd_rm "$@" ;;
+  -h|--help|help|'') usage ;;
+  *) usage >&2; exit 2 ;;
+esac

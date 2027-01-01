@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Disposable acceptance test against a real t3code-docker image. It uses its own
+# Compose project, publishes no host ports and removes only what it created.
+#
+#   tests/e2e.sh [IMAGE]
+set -euo pipefail
+
+IMAGE="${1:-dizys/t3code-docker:0.32.4}"
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+PROJECT="graftbox-e2e-$$"
+SCRATCH="$(mktemp -d)"
+
+# The parts of t3code-docker's compose.yaml that matter here.
+cat >"$SCRATCH/compose.yaml" <<YAML
+services:
+  t3code:
+    image: $IMAGE
+    volumes:
+      - t3-home:/home/t3
+      - ./workspace:/workspace
+    environment:
+      PUID: "1201"
+      PGID: "1202"
+      T3_PREINSTALL: none
+volumes:
+  t3-home:
+YAML
+cp "$ROOT/tests/compose.sidecar.yaml" "$SCRATCH/compose.docker.yaml"
+
+export PGID=1202 GRAFTBOX_DIR="$ROOT"
+unset COMPOSE_PROFILES COMPOSE_FILE
+compose() {
+  docker compose --env-file /dev/null --project-directory "$SCRATCH" -p "$PROJECT" \
+    -f "$SCRATCH/compose.yaml" -f "$SCRATCH/compose.docker.yaml" -f "$ROOT/compose.graftbox.yaml" "$@"
+}
+# A login shell, as T3 Code's terminals and agents get.
+agent() { compose exec -T -u t3 t3code bash -lceu "$1"; }
+
+cleanup() {
+  local result=$?
+  if [ "$result" -ne 0 ]; then compose logs --tail 60 >&2 || true; fi
+  compose down -v --timeout 45 >/dev/null 2>&1 || true
+  docker run --rm -v "$SCRATCH:/scratch" --entrypoint /bin/rm "$IMAGE" -rf /scratch/workspace >/dev/null 2>&1 || true
+  rm -rf "$SCRATCH"
+  return "$result"
+}
+trap cleanup EXIT
+
+passed() { printf '  PASS %s\n' "$1"; }
+fail() { printf '  FAIL %s\n' "$1" >&2; exit 1; }
+eventually() {
+  local attempt
+  for attempt in $(seq 1 60); do
+    if agent "$1" >/dev/null 2>&1; then return 0; fi
+    sleep 2
+  done
+  echo "  FAIL timed out after $attempt attempts: $1" >&2
+  agent "$1"
+}
+
+compose up -d --no-build >/dev/null
+eventually 'docker -H unix:///var/run/docker.sock info'
+
+# One repository with a fixed container name and port, checked out twice.
+agent 'cd /workspace
+  git init -q -b main app
+  cd app
+  git config user.email e2e@example.invalid
+  git config user.name e2e
+  cat > compose.yaml <<YAML
+services:
+  web:
+    image: nginx:alpine
+    container_name: web
+    ports: ["8080:80"]
+    volumes: ["./site:/usr/share/nginx/html:ro"]
+YAML
+  mkdir site
+  echo main > site/index.html
+  git add -A
+  git commit -qm init
+  mkdir -p ~/.t3/worktrees/app
+  git worktree add -q -b feature ~/.t3/worktrees/app/feature-1
+  echo feature > ~/.t3/worktrees/app/feature-1/site/index.html'
+
+MAIN=/workspace/app
+TREE=/home/t3/.t3/worktrees/app/feature-1
+
+agent "cd $MAIN && docker compose up -d"
+agent "cd $TREE && docker compose up -d"
+passed 'two checkouts run the same container name and port'
+
+main_ip="$(agent "cd $MAIN && graftbox host")"
+tree_ip="$(agent "cd $TREE/site && graftbox host")"
+[ "$main_ip" != "$tree_ip" ] || fail 'both checkouts share an address'
+eventually "[ \"\$(curl -fsS --max-time 3 http://$main_ip:8080)\" = main ]"
+eventually "[ \"\$(curl -fsS --max-time 3 http://$tree_ip:8080)\" = feature ]"
+passed 'each is reachable from T3 Code and serves its own files'
+
+agent "cd $MAIN && [ \"\$(docker ps --format '{{.Names}}')\" = web ]
+  cd /tmp && [ -z \"\$(docker ps --format '{{.Names}}' | grep -x web)\" ]"
+passed 'the directory picks the daemon; elsewhere it is the shared one'
+
+agent "cd $TREE && docker run --rm --user \"\$(id -u):\$(id -g)\" -v \"\$PWD:/data\" alpine:3 touch /data/made
+  [ \"\$(stat -c %u:%g made)\" = 1201:1202 ]" >/dev/null
+passed 'bind mounts keep the ownership'
+
+agent "cd $TREE && graftbox exec -- sh -c '
+  [ \"\$T3_ENV_HOST\" = $tree_ip ]
+  [ \"\$TESTCONTAINERS_HOST_OVERRIDE\" = $tree_ip ]
+  sock=\${DOCKER_HOST#unix://}
+  docker run --rm -v \"\$sock:\$sock\" alpine:3 test -S \"\$sock\"'" >/dev/null
+passed 'exec sets the endpoint, and its socket can be mounted'
+
+[ "$(compose exec -T t3code bash -ceu "cd $MAIN && docker ps --format '{{.Names}}'")" = web ] || fail 'root did not reach the environment'
+passed 'a root shell is stepped down to t3'
+
+for service in t3code docker; do
+  compose restart "$service" >/dev/null 2>&1
+  eventually "cd $MAIN && docker start web >/dev/null && [ \"\$(curl -fsS --max-time 3 http://$main_ip:8080)\" = main ]"
+  eventually "cd $TREE && docker start web >/dev/null && [ \"\$(curl -fsS --max-time 3 http://$tree_ip:8080)\" = feature ]"
+  passed "same addresses after restarting $service"
+done
+
+agent "cd $TREE && graftbox rm && [ \"\$(graftbox status | wc -l)\" = 2 ]"
+passed 'rm removes one environment'
+
+printf '\ngraftbox acceptance passed.\n'
