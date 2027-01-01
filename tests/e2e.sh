@@ -55,6 +55,7 @@ diagnose() {
     docker ps -a --format "{{.Names}} {{.Status}}"'
   # Answers here but not in t3code mean the hop between t3code and the sidecar is at fault.
   echo '--- environments, asked from the sidecar'
+  # shellcheck disable=SC2016 # expands in the sidecar
   compose exec -T docker sh -c 'for ip in 10.213.0.10 10.213.0.11; do echo "$ip: $(wget -qO- -T 3 http://$ip:8080 2>&1)"; done'
 }
 
@@ -164,7 +165,8 @@ sleep 20
 passed 'a busy environment is neither stopped nor evicted'
 
 agent "cd $MAIN && GRAFTBOX_MAX_ENVS=1 GRAFTBOX_EVICT_AFTER_MINUTES=0 graftbox up" >/dev/null 2>&1
-[ "$(state $TREE)" = stopped ] && [ "$(state $MAIN)" = running ] || fail 'the idle one was not evicted'
+[ "$(state $TREE)" = stopped ] || fail 'the idle one was not evicted'
+[ "$(state $MAIN)" = running ] || fail 'the new one is not running'
 passed 'at the cap, the idle environment makes room'
 
 agent 'graftbox status --size' | grep -E '[0-9](k|M|G)B' >/dev/null || fail 'no size'
