@@ -17,6 +17,8 @@ IDLE_MINUTES=${GRAFTBOX_IDLE_MINUTES:-240}
 EVICT_MINUTES=${GRAFTBOX_EVICT_AFTER_MINUTES:-10}
 GC_MINUTES=${GRAFTBOX_GC_MINUTES:-1440}
 PORT_FIRST=${GRAFTBOX_PORT_FIRST:-20000}
+MIRROR=${GRAFTBOX_MIRROR:-1}
+MIRROR_IMAGE=${GRAFTBOX_MIRROR_IMAGE:-registry:3}
 
 die() { printf 'graftbox: %s\n' "$*" >&2; exit 2; }
 
@@ -95,7 +97,7 @@ ensure_network() {
   current=$(shared network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$NETWORK" 2>/dev/null) || current=
   if [ -n "$current" ]; then
     [ "$current" = "$SUBNET" ] ||
-      die "network $NETWORK uses $current, not $SUBNET; remove the environments and that network to change it"
+      die "network $NETWORK uses $current, not $SUBNET; remove the environments, graftbox-mirror and that network to change it"
     return 0
   fi
   # nat-unprotected lets t3code reach the environments directly. Needs Engine 28+.
@@ -107,6 +109,25 @@ ensure_network() {
 running() {
   found=$(shared inspect -f '{{.State.Running}}' "graftbox-$1" 2>/dev/null) || found=absent
   printf '%s\n' "$found"
+}
+
+mirror_address() { printf '%s\n' "${SUBNET%.*}.2"; }
+
+# A Docker Hub cache shared by the environments. Without it they pull directly.
+ensure_mirror() {
+  [ "$MIRROR" != 0 ] || return 0
+  found=$(shared inspect -f '{{.State.Running}}' graftbox-mirror 2>/dev/null) || found=absent
+  case $found in
+    true) return 0 ;;
+    absent)
+      shared volume create --label graftbox.mirror=1 graftbox-mirror >/dev/null &&
+        shared run -d --name graftbox-mirror --label graftbox.mirror=1 --restart unless-stopped \
+          --network "$NETWORK" --ip "$(mirror_address)" \
+          --log-opt max-size=10m --log-opt max-file=3 \
+          -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io \
+          -v graftbox-mirror:/var/lib/registry "$MIRROR_IMAGE" >/dev/null ;;
+    *) shared start graftbox-mirror >/dev/null ;;
+  esac || echo 'graftbox: no image cache; environments pull directly' >&2
 }
 
 # Give ROOT a block of 10 ports, for servers run directly in t3code.
@@ -165,10 +186,12 @@ create() {
   IFS=$ifs
   # The socket has the same path in and outside the environment, so tools that
   # mount $DOCKER_HOST's socket into a container (act, Testcontainers) find it.
-  shared "$@" "$IMAGE" dockerd \
+  set -- "$@" "$IMAGE" dockerd \
     --host=unix:///var/run/docker.sock \
     --host="unix://$SOCKETS/$ID/docker.sock" \
-    --group="$(id -g)" >/dev/null
+    --group="$(id -g)"
+  [ "$MIRROR" = 0 ] || set -- "$@" "--registry-mirror=http://$(mirror_address):5000"
+  shared "$@" >/dev/null
 }
 
 ready() { (unset DOCKER_CONTEXT; DOCKER_HOST="unix://$SOCKETS/$ID/docker.sock" "$DOCKER" version >/dev/null 2>&1); }
@@ -194,7 +217,7 @@ make_room() {
   while :; do
     ids=$(running_ids)
     [ "$(printf '%s' "$ids" | grep -c .)" -ge "$MAX" ] || return 0
-    oldest= oldest_age=-1
+    oldest='' oldest_age=-1
     for id in $ids; do
       if in_use "$id"; then continue; fi
       minutes=$(age "$STATE/$id/used")
@@ -217,6 +240,7 @@ ensure() {
   lock_all
   record
   ensure_network
+  ensure_mirror
   case $(running "$ID") in
     true) ;;
     absent) make_room; create ;;

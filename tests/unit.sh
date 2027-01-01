@@ -11,6 +11,7 @@ export GRAFTBOX_STATE="$SCRATCH/state" GRAFTBOX_ROOTS="$SCRATCH/ws:$SCRATCH/home
 export GRAFTBOX_WORKTREES="$SCRATCH/home/worktrees"
 export GRAFTBOX_DOCKER="$SCRATCH/docker" GRAFTBOX_BIN="$SCRATCH/routed" CALLS="$SCRATCH/calls"
 unset DOCKER_HOST DOCKER_CONTEXT GRAFTBOX_ENABLED
+# shellcheck disable=SC2016 # expands when the fake runs
 printf '#!/bin/sh\necho "$*" >>"$CALLS"\n' >"$GRAFTBOX_DOCKER"
 printf '#!/bin/sh\necho routed\n' >"$GRAFTBOX_BIN"
 chmod +x "$GRAFTBOX_DOCKER" "$GRAFTBOX_BIN"

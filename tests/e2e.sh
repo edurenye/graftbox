@@ -22,8 +22,11 @@ services:
       PUID: "1201"
       PGID: "1202"
       T3_PREINSTALL: none
+    networks: [default, proxy]
 volumes:
   t3-home:
+networks:
+  proxy:
 YAML
 cp "$ROOT/tests/compose.sidecar.yaml" "$SCRATCH/compose.docker.yaml"
 
@@ -123,6 +126,9 @@ for service in t3code docker; do
   passed "same addresses after restarting $service"
 done
 
+agent 'docker -H unix:///run/t3-docker/docker.sock logs graftbox-mirror 2>&1 | grep -q library/nginx'
+passed 'environments pull through the shared cache'
+
 state() { agent "graftbox status | awk -v path=$1 '\$NF == path { print \$2 }'"; }
 
 agent "cd $TREE && graftbox stop"
@@ -152,11 +158,20 @@ passed 'the keeper stops idle environments'
 
 agent "cd $MAIN && git worktree remove --force $TREE"
 eventually "sleep 15; ! graftbox status | grep -q feature-1"
+# shellcheck disable=SC2016 # expands in the container
 agent '[ "$(docker -H unix:///run/t3-docker/docker.sock volume ls -q --filter label=graftbox.id | wc -l)" = 1 ]
   [ "$(ls /run/t3-docker/envs | wc -l)" = 1 ]'
 passed 'the keeper removes the environment of a deleted worktree'
 
 agent "cd $MAIN && graftbox rm && [ \"\$(graftbox status | wc -l)\" = 1 ]"
 passed 'rm removes an environment'
+
+# The turn-off commands from the README.
+sed -n "/<<'SCRIPT'$/,/^SCRIPT$/p" "$ROOT/README.md" | sed '1d;$d' >"$SCRATCH/off.sh"
+[ -s "$SCRATCH/off.sh" ] || fail 'no turn-off commands in the README'
+compose exec -T docker sh -eu <"$SCRATCH/off.sh" >/dev/null
+[ -z "$(compose exec -T docker sh -c 'docker ps -aq; docker volume ls -q --filter name=graftbox; docker network ls -q --filter name=graftbox')" ] ||
+  fail 'the turn-off commands left something behind'
+passed 'the turn-off commands remove everything graftbox made'
 
 printf '\ngraftbox acceptance passed.\n'
