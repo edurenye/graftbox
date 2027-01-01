@@ -1,0 +1,33 @@
+#!/bin/sh
+# Stands in for `docker`: sends commands to the current checkout's daemon.
+REAL=${GRAFTBOX_DOCKER:-/usr/local/bin/docker}
+GRAFTBOX=${GRAFTBOX_BIN:-/opt/graftbox/bin/graftbox}
+
+# An explicit choice of daemon always wins.
+if [ -n "${DOCKER_HOST:-}" ] || [ -n "${DOCKER_CONTEXT:-}" ] || [ "${GRAFTBOX_ENABLED:-1}" = 0 ]; then
+  exec "$REAL" "$@"
+fi
+
+# Find the command among the global options.
+command=
+second=
+value=
+for arg in "$@"; do
+  if [ -n "$value" ]; then value=; continue; fi
+  if [ -n "$command" ]; then second=$arg; break; fi
+  case $arg in
+    -H|-H?*|--host|--host=*|-c|-c?*|--context|--context=*) exec "$REAL" "$@" ;;
+    --config|-l|--log-level|--tlscacert|--tlscert|--tlskey) value=1 ;;
+    -v|--version|--help) exec "$REAL" "$@" ;;
+    -*) ;;
+    *) command=$arg ;;
+  esac
+done
+
+# These only ask about the client, so they must not start an environment.
+case "$command $second" in
+  ' '*|help\ *|version\ *|context\ *|login\ *|logout\ *|'compose version'|'buildx version')
+    exec "$REAL" "$@" ;;
+esac
+
+exec "$GRAFTBOX" exec -- "$REAL" "$@"

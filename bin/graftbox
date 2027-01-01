@@ -1,0 +1,458 @@
+#!/bin/sh
+# graftbox: one Docker daemon per Git checkout, nested in the DinD sidecar.
+# POSIX sh: it runs in t3code (dash) and in the keeper (busybox ash).
+set -eu
+
+STATE=${GRAFTBOX_STATE:-/home/t3/.local/state/graftbox}
+DOCKER=${GRAFTBOX_DOCKER:-/usr/local/bin/docker}
+SHARED=${GRAFTBOX_SHARED_SOCKET:-/run/t3-docker/docker.sock}
+SOCKETS=${GRAFTBOX_SOCKETS:-/run/t3-docker/envs}
+ROOTS=${GRAFTBOX_ROOTS:-/workspace:/home/t3}
+WORKTREES=${GRAFTBOX_WORKTREES:-${T3CODE_HOME:-/home/t3/.t3}/worktrees}
+SUBNET=${GRAFTBOX_SUBNET:-10.213.0.0/24}
+IMAGE=${GRAFTBOX_IMAGE:-docker:29-dind}
+NETWORK=graftbox
+BRIDGE=graftbox0
+MAX=${GRAFTBOX_MAX_ENVS:-3}
+IDLE_MINUTES=${GRAFTBOX_IDLE_MINUTES:-240}
+EVICT_MINUTES=${GRAFTBOX_EVICT_AFTER_MINUTES:-10}
+GC_MINUTES=${GRAFTBOX_GC_MINUTES:-1440}
+PORT_FIRST=${GRAFTBOX_PORT_FIRST:-20000}
+MIRROR=${GRAFTBOX_MIRROR:-1}
+MIRROR_IMAGE=${GRAFTBOX_MIRROR_IMAGE:-registry:3}
+
+die() { printf 'graftbox: %s\n' "$*" >&2; exit 2; }
+
+usage() {
+  cat <<'EOF'
+usage: graftbox <command>
+  up                 start this checkout's environment
+  exec -- CMD...     run CMD against it
+  host               print its IP address
+  root               print the checkout this folder belongs to
+  ports              print the first of this checkout's 10 reserved ports
+  stop [--force]     stop it, keeping its data
+  status [--size]    list environments
+  rm [PATH|ID]       delete an environment and its data
+  gc                 delete environments whose checkout is gone
+EOF
+}
+
+# The sidecar's own daemon, which hosts the environments.
+shared() { (unset DOCKER_CONTEXT; DOCKER_HOST="unix://$SHARED" "$DOCKER" "$@"); }
+
+# Prints the checkout that owns the current directory.
+# Returns 1 outside any checkout graftbox manages, 2 if it cannot tell.
+checkout_root() {
+  dir=$(pwd -P) || return 2
+  worktrees=$(cd "$WORKTREES" 2>/dev/null && pwd -P) || worktrees=$WORKTREES
+  # T3 worktrees: <repo>/<thread> is one environment, even with several repositories.
+  case $dir in
+    "$worktrees"/*/*)
+      rel=${dir#"$worktrees"/}
+      rest=${rel#*/}
+      printf '%s\n' "$worktrees/${rel%%/*}/${rest%%/*}"
+      return 0 ;;
+  esac
+
+  probe=$dir
+  while [ ! -e "$probe/.git" ]; do
+    [ "$probe" != / ] || return 1
+    probe=$(dirname "$probe")
+  done
+  top=$(git -C "$probe" rev-parse --show-toplevel) || return 2
+  while :; do
+    super=$(git -C "$top" rev-parse --show-superproject-working-tree) || return 2
+    [ -n "$super" ] || break
+    top=$super
+  done
+
+  # Only paths the daemons share can be bind mounted.
+  ifs=$IFS; IFS=:
+  for root in $ROOTS; do
+    case $top/ in "$root"/*) IFS=$ifs; printf '%s\n' "$top"; return 0 ;; esac
+  done
+  IFS=$ifs
+  return 1
+}
+
+# Sets ROOT and ID, or returns 1 outside a checkout.
+identify() {
+  rc=0
+  ROOT=$(checkout_root) || rc=$?
+  case $rc in
+    0) ID=$(printf '%s' "$ROOT" | sha256sum | cut -c1-12) ;;
+    1) return 1 ;;
+    *) die "cannot identify the Git checkout here" ;;
+  esac
+}
+
+lock_all() {
+  mkdir -p "$STATE"
+  exec 9>>"$STATE/lock"
+  flock 9
+}
+unlock_all() { exec 9>&-; }
+
+ensure_network() {
+  current=$(shared network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$NETWORK" 2>/dev/null) || current=
+  if [ -n "$current" ]; then
+    [ "$current" = "$SUBNET" ] ||
+      die "network $NETWORK uses $current, not $SUBNET; remove the environments, graftbox-nat, graftbox-mirror and that network to change it"
+    return 0
+  fi
+  # nat-unprotected lets t3code reach the environments directly. Needs Engine 28+.
+  shared network create --subnet "$SUBNET" -o "com.docker.network.bridge.name=$BRIDGE" \
+    -o com.docker.network.bridge.gateway_mode_ipv4=nat-unprotected "$NETWORK" >/dev/null
+}
+
+# true, false or absent. inspect prints a blank line for a missing container.
+running() {
+  found=$(shared inspect -f '{{.State.Running}}' "graftbox-$1" 2>/dev/null) || found=absent
+  printf '%s\n' "$found"
+}
+
+# Environments must see t3code's traffic as coming from the sidecar: a network
+# inside one can use the same range as t3code's, and would swallow the replies.
+# The rule lives in the sidecar's network namespace, so a helper there keeps it.
+ensure_nat() {
+  found=$(shared inspect -f '{{.State.Running}}' graftbox-nat 2>/dev/null) || found=absent
+  case $found in
+    true) return 0 ;;
+    absent)
+      rule="POSTROUTING -o $BRIDGE ! -s $SUBNET -j MASQUERADE"
+      shared run -d --name graftbox-nat --label graftbox.nat=1 --restart unless-stopped \
+        --network host --cap-add NET_ADMIN --log-opt max-size=10m --log-opt max-file=3 \
+        --entrypoint sh "$IMAGE" -c "trap 'exit 0' TERM
+          while :; do
+            iptables -w -t nat -C $rule 2>/dev/null || iptables -w -t nat -A $rule
+            sleep 2 & wait \$!
+          done" >/dev/null ;;
+    *) shared start graftbox-nat >/dev/null ;;
+  esac
+}
+
+mirror_address() { printf '%s\n' "${SUBNET%.*}.2"; }
+
+# A Docker Hub cache shared by the environments. Without it they pull directly.
+ensure_mirror() {
+  [ "$MIRROR" != 0 ] || return 0
+  found=$(shared inspect -f '{{.State.Running}}' graftbox-mirror 2>/dev/null) || found=absent
+  case $found in
+    true) return 0 ;;
+    absent)
+      shared volume create --label graftbox.mirror=1 graftbox-mirror >/dev/null &&
+        shared run -d --name graftbox-mirror --label graftbox.mirror=1 --restart unless-stopped \
+          --network "$NETWORK" --ip "$(mirror_address)" \
+          --log-opt max-size=10m --log-opt max-file=3 \
+          -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io \
+          -v graftbox-mirror:/var/lib/registry "$MIRROR_IMAGE" >/dev/null ;;
+    *) shared start graftbox-mirror >/dev/null ;;
+  esac || echo 'graftbox: no image cache; environments pull directly' >&2
+}
+
+# Give ROOT a block of 10 ports, for servers run directly in t3code.
+reserve_ports() {
+  [ ! -s "$STATE/$ID/ports" ] || return 0
+  taken=" $(cat "$STATE"/*/ports 2>/dev/null | tr '\n' ' ') "
+  port=$PORT_FIRST
+  # Stay below the kernel's ephemeral range.
+  while [ "$port" -le 32750 ]; do
+    case $taken in
+      *" $port "*) port=$((port + 10)) ;;
+      *) printf '%s\n' "$port" >"$STATE/$ID/ports"; return 0 ;;
+    esac
+  done
+  die "no free port block"
+}
+
+record() {
+  mkdir -p "$STATE/$ID"
+  printf '%s\n' "$ROOT" >"$STATE/$ID/path"
+  reserve_ports
+}
+
+cmd_ports() { require_checkout; lock_all; record; unlock_all; cat "$STATE/$ID/ports"; }
+
+# The address kept for this checkout, or the lowest one no environment has.
+address() {
+  if [ -r "$STATE/$ID/ip" ]; then cat "$STATE/$ID/ip"; return 0; fi
+  prefix=${SUBNET%.*}
+  taken=" $(cat "$STATE"/*/ip 2>/dev/null | tr '\n' ' ') "
+  n=10
+  while [ "$n" -le 250 ]; do
+    case $taken in
+      *" $prefix.$n "*) n=$((n + 1)) ;;
+      *) printf '%s\n' "$prefix.$n"; return 0 ;;
+    esac
+  done
+  die "no free address in $SUBNET"
+}
+
+create() {
+  ip=$(address)
+  printf '%s\n' "$ip" >"$STATE/$ID/ip"
+  shared volume create --label "graftbox.id=$ID" --label "graftbox.path=$ROOT" "graftbox-$ID" >/dev/null
+
+  set -- run -d --name "graftbox-$ID" --privileged --restart unless-stopped \
+    --network "$NETWORK" --ip "$ip" \
+    --label "graftbox.id=$ID" --label "graftbox.path=$ROOT" \
+    --log-opt max-size=10m --log-opt max-file=3 \
+    -e DOCKER_TLS_CERTDIR= \
+    -v "graftbox-$ID:/var/lib/docker" \
+    -v "$SOCKETS/$ID:$SOCKETS/$ID"
+  # Bind mount sources are resolved by the daemon, so the paths must match.
+  ifs=$IFS; IFS=:
+  for root in $ROOTS; do set -- "$@" -v "$root:$root"; done
+  IFS=$ifs
+  # The socket has the same path in and outside the environment, so tools that
+  # mount $DOCKER_HOST's socket into a container (act, Testcontainers) find it.
+  set -- "$@" "$IMAGE" dockerd \
+    --host=unix:///var/run/docker.sock \
+    --host="unix://$SOCKETS/$ID/docker.sock" \
+    --group="$(id -g)"
+  [ "$MIRROR" = 0 ] || set -- "$@" "--registry-mirror=http://$(mirror_address):5000"
+  shared "$@" >/dev/null
+}
+
+ready() { (unset DOCKER_CONTEXT; DOCKER_HOST="unix://$SOCKETS/$ID/docker.sock" "$DOCKER" version >/dev/null 2>&1); }
+
+# Minutes since a file was modified; a missing file is infinitely old.
+age() {
+  modified=$(stat -c %Y "$1" 2>/dev/null) || modified=0
+  echo $((($(date +%s) - modified) / 60))
+}
+
+# A running command holds a shared lock on the environment it uses.
+in_use() {
+  [ -e "$STATE/$1/lock" ] || return 1
+  if (flock -n -x 7) 7<"$STATE/$1/lock"; then return 1; fi
+}
+
+stop_env() { shared stop -t 30 "graftbox-$1" >/dev/null; }
+
+running_ids() { shared ps --filter label=graftbox.id --format '{{.Label "graftbox.id"}}'; }
+
+# Stop the least recently used idle environments until one more fits.
+make_room() {
+  while :; do
+    ids=$(running_ids)
+    [ "$(printf '%s' "$ids" | grep -c .)" -ge "$MAX" ] || return 0
+    oldest='' oldest_age=-1
+    for id in $ids; do
+      if in_use "$id"; then continue; fi
+      minutes=$(age "$STATE/$id/used")
+      if [ "$minutes" -ge "$EVICT_MINUTES" ] && [ "$minutes" -gt "$oldest_age" ]; then
+        oldest=$id oldest_age=$minutes
+      fi
+    done
+    if [ -z "$oldest" ]; then
+      cmd_status >&2
+      die "$MAX environments are already in use (GRAFTBOX_MAX_ENVS). Stop one with: graftbox stop --force ID"
+    fi
+    printf 'graftbox: stopping the idle environment of %s to make room\n' "$(cat "$STATE/$oldest/path" 2>/dev/null)" >&2
+    stop_env "$oldest"
+  done
+}
+
+# Start the environment of ROOT. Leaves a shared lock on it held on fd 8, which
+# whatever we exec inherits: an environment with a holder is in use.
+ensure() {
+  lock_all
+  record
+  ensure_network
+  ensure_nat
+  ensure_mirror
+  case $(running "$ID") in
+    true) ;;
+    absent) make_room; create ;;
+    # Recreated, so a changed image or setting applies. Its data is in the volume.
+    *) make_room; shared rm "graftbox-$ID" >/dev/null; create ;;
+  esac
+
+  tries=0
+  until ready; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 120 ]; then
+      shared logs --tail 20 "graftbox-$ID" >&2 || true
+      die "the environment for $ROOT did not start"
+    fi
+    sleep 0.5
+  done
+
+  touch "$STATE/$ID/used"
+  exec 8>>"$STATE/$ID/lock"
+  flock -s 8
+  unlock_all
+  IP=$(cat "$STATE/$ID/ip")
+}
+
+require_checkout() { identify || die "not inside a Git checkout under $ROOTS"; }
+
+cmd_exec() {
+  [ "${1:-}" != -- ] || shift
+  [ "$#" -gt 0 ] || die "usage: graftbox exec -- CMD..."
+  # Elsewhere, commands keep using the shared daemon.
+  identify || exec "$@"
+  ensure
+  unset DOCKER_CONTEXT
+  export DOCKER_HOST="unix://$SOCKETS/$ID/docker.sock"
+  export GRAFTBOX_ID="$ID" T3_ENV_HOST="$IP"
+  GRAFTBOX_PORT_BASE=$(cat "$STATE/$ID/ports")
+  export GRAFTBOX_PORT_BASE
+  export TESTCONTAINERS_HOST_OVERRIDE="$IP"
+  export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock
+  exec "$@"
+}
+
+# Delete one environment. The caller holds the global lock.
+remove_env() {
+  shared rm -f "graftbox-$1" >/dev/null 2>&1 || true
+  shared volume rm "graftbox-$1" >/dev/null 2>&1 || true
+  # t3code mounts the socket directory read-only; the daemon does not.
+  shared run --rm --network none --entrypoint rm -v "$SOCKETS:/envs" "$IMAGE" -rf "/envs/$1" >/dev/null 2>&1 || true
+  rm -rf "${STATE:?}/$1"
+}
+
+# Sets ID from an argument (an ID or a folder) or from the current directory.
+select_env() {
+  if [ -n "${1:-}" ] && [ -d "$STATE/$1" ]; then
+    ID=$1
+  else
+    if [ -n "${1:-}" ]; then cd "$1" || die "no such environment or folder: $1"; fi
+    require_checkout
+  fi
+}
+
+cmd_stop() {
+  force=
+  if [ "${1:-}" = --force ]; then force=1; shift; fi
+  select_env "${1:-}"
+  [ -d "$STATE/$ID" ] || return 0
+  lock_all
+  if [ "$(running "$ID")" = true ]; then
+    if [ -z "$force" ] && in_use "$ID"; then
+      # Not a failure: a settle hook must not report one.
+      echo 'graftbox: left running, a command is using it (--force to stop anyway)' >&2
+    else
+      stop_env "$ID"
+    fi
+  fi
+  unlock_all
+}
+
+# Every ID that has state, a container or a volume.
+all_ids() {
+  {
+    for dir in "$STATE"/*/; do [ ! -d "$dir" ] || basename "$dir"; done
+    shared ps -a --filter label=graftbox.id --format '{{.Label "graftbox.id"}}'
+    shared volume ls --filter label=graftbox.id --format '{{.Label "graftbox.id"}}'
+  } | sort -u
+}
+
+# Gone means deleted, not unmounted: an empty or missing shared root proves nothing.
+checkout_gone() {
+  [ -n "$1" ] && [ ! -e "$1" ] || return 1
+  ifs=$IFS; IFS=:
+  for root in $ROOTS; do
+    case $1 in
+      "$root"/*) IFS=$ifs; [ -n "$(ls -A "$root" 2>/dev/null)" ]; return ;;
+    esac
+  done
+  IFS=$ifs
+  return 1
+}
+
+# The caller holds the global lock.
+collect() {
+  for id in $(all_ids); do
+    path=$(cat "$STATE/$id/path" 2>/dev/null) ||
+      path=$(shared volume inspect -f '{{index .Labels "graftbox.path"}}' "graftbox-$id" 2>/dev/null) || continue
+    if ! checkout_gone "$path"; then
+      rm -f "$STATE/$id/missing"
+      continue
+    fi
+    if [ ! -e "$STATE/$id/missing" ]; then
+      if [ ! -d "$STATE/$id" ]; then
+        mkdir -p "$STATE/$id"
+        chown "$(stat -c %u:%g "$STATE")" "$STATE/$id"
+      fi
+      : >"$STATE/$id/missing"
+    fi
+    # T3 can remove a worktree and restore it later, so wait before deleting.
+    if [ "$(age "$STATE/$id/missing")" -ge "$GC_MINUTES" ] && ! in_use "$id"; then
+      printf 'graftbox: removing the environment of the deleted checkout %s\n' "$path" >&2
+      remove_env "$id"
+    fi
+  done
+}
+
+cmd_gc() { lock_all; collect; unlock_all; }
+
+# The keeper's periodic work: stop idle environments, then collect.
+cmd_maintain() {
+  # Only `up` creates state, as the t3 user; before that there is nothing to do.
+  [ -e "$STATE/lock" ] || return 0
+  exec 9<"$STATE/lock"
+  flock 9
+  for id in $(running_ids); do
+    [ -d "$STATE/$id" ] || continue
+    if in_use "$id"; then
+      touch "$STATE/$id/used"
+    elif [ "$IDLE_MINUTES" -gt 0 ] && [ "$(age "$STATE/$id/used")" -ge "$IDLE_MINUTES" ]; then
+      printf 'graftbox: stopping the idle environment of %s\n' "$(cat "$STATE/$id/path")" >&2
+      stop_env "$id"
+    fi
+  done
+  collect
+  unlock_all
+}
+
+cmd_rm() {
+  select_env "${1:-}"
+  [ -d "$STATE/$ID" ] || die "no environment here"
+  lock_all
+  remove_env "$ID"
+  unlock_all
+}
+
+cmd_status() {
+  sizes=
+  if [ "${1:-}" = --size ]; then
+    sizes=$(shared system df -v --format '{{range .Volumes}}{{println .Name .Size}}{{end}}')
+  fi
+  printf '%-14s%-9s%-16s%-10s%s\n' ID STATE ADDRESS SIZE CHECKOUT
+  for dir in "$STATE"/*/; do
+    [ -r "$dir/path" ] || continue
+    id=$(basename "$dir")
+    case $(running "$id") in
+      true) state=running; if in_use "$id"; then state=busy; fi ;;
+      absent) state=absent ;;
+      *) state=stopped ;;
+    esac
+    size=$(printf '%s\n' "$sizes" | awk -v name="graftbox-$id" '$1 == name { print $2 }')
+    printf '%-14s%-9s%-16s%-10s%s\n' "$id" "$state" "$(cat "$dir/ip" 2>/dev/null || echo -)" "${size:--}" "$(cat "$dir/path")"
+  done
+}
+
+# `docker exec` runs as root; state and environments belong to the t3 user.
+if [ "$(id -u)" = 0 ] && [ -z "${GRAFTBOX_KEEPER:-}" ] && command -v gosu >/dev/null 2>&1 && id t3 >/dev/null 2>&1; then
+  exec gosu t3 "$0" "$@"
+fi
+
+command=${1:-}
+[ "$#" -eq 0 ] || shift
+case $command in
+  up) require_checkout; ensure; printf '%s is ready at %s\n' "$ROOT" "$IP" ;;
+  exec) cmd_exec "$@" ;;
+  host) require_checkout; ensure; printf '%s\n' "$IP" ;;
+  stop) cmd_stop "$@" ;;
+  ports) cmd_ports ;;
+  root) require_checkout; printf '%s\n' "$ROOT" ;;
+  status) cmd_status "$@" ;;
+  rm) cmd_rm "$@" ;;
+  gc) cmd_gc ;;
+  maintain) cmd_maintain ;;
+  -h|--help|help|'') usage ;;
+  *) usage >&2; exit 2 ;;
+esac

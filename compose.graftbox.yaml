@@ -1,0 +1,42 @@
+# graftbox: a Docker daemon per Git checkout. Add after compose.docker.yaml:
+#   COMPOSE_FILE=compose.yaml:compose.docker.yaml:graftbox/compose.graftbox.yaml
+# Paths are relative to the first file's folder, hence GRAFTBOX_DIR.
+x-graftbox-env: &graftbox-env
+  GRAFTBOX_SUBNET: ${GRAFTBOX_SUBNET:-10.213.0.0/24}
+  GRAFTBOX_IMAGE: ${GRAFTBOX_IMAGE:-${T3_DOCKER_IMAGE:-docker:29-dind}}
+  GRAFTBOX_MAX_ENVS: ${GRAFTBOX_MAX_ENVS:-3}
+  GRAFTBOX_IDLE_MINUTES: ${GRAFTBOX_IDLE_MINUTES:-240}
+  GRAFTBOX_EVICT_AFTER_MINUTES: ${GRAFTBOX_EVICT_AFTER_MINUTES:-10}
+  GRAFTBOX_GC_MINUTES: ${GRAFTBOX_GC_MINUTES:-1440}
+  GRAFTBOX_MIRROR: ${GRAFTBOX_MIRROR:-1}
+
+services:
+  t3code:
+    environment:
+      <<: *graftbox-env
+    volumes:
+      - ${GRAFTBOX_DIR:-./graftbox}:/opt/graftbox:ro
+      - ${GRAFTBOX_DIR:-./graftbox}/shim/docker:/usr/local/sbin/docker:ro
+      - ${GRAFTBOX_DIR:-./graftbox}/bin/graftbox:/usr/local/bin/graftbox:ro
+      - ${GRAFTBOX_DIR:-./graftbox}/profile.d/graftbox.sh:/etc/profile.d/graftbox.sh:ro
+
+  graftbox-keeper:
+    image: ${T3_DOCKER_IMAGE:-docker:29-dind}
+    restart: unless-stopped
+    network_mode: "service:t3code"
+    cap_add: [NET_ADMIN]
+    depends_on: [t3code, docker]
+    entrypoint: ["/opt/graftbox/bin/keeper"]
+    environment:
+      <<: *graftbox-env
+    volumes:
+      - ${GRAFTBOX_DIR:-./graftbox}:/opt/graftbox:ro
+      - t3-docker-run:/run/t3-docker:ro
+      # State, and the checkouts, to see which were deleted.
+      - t3-home:/home/t3
+      - ${T3_WORKSPACE_HOST:-./workspace}:/workspace:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,24 @@
+#!/bin/sh
+# Runs in t3code's network namespace and keeps the route to the environments.
+# Once a minute it also stops idle environments and removes orphaned ones.
+set -u
+SUBNET=${GRAFTBOX_SUBNET:-10.213.0.0/24}
+
+trap 'exit 0' TERM INT
+export GRAFTBOX_KEEPER=1
+tick=0
+
+while :; do
+  # Restarting t3code replaces its namespace. Exit, so Docker restarts us in the new one.
+  ip route | grep -q '^default' || exit 1
+  # The sidecar's address can change when it restarts.
+  gateway=$(getent hosts docker | awk '{ print $1; exit }')
+  [ -z "$gateway" ] || ip route replace "$SUBNET" via "$gateway" || exit 1
+  if [ "$tick" -ge 30 ]; then
+    tick=0
+    /opt/graftbox/bin/graftbox maintain || echo 'keeper: maintenance failed' >&2
+  fi
+  tick=$((tick + 1))
+  sleep 2 &
+  wait $!
+done

@@ -1,0 +1,34 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck bin/* shim/docker profile.d/graftbox.sh tests/*.sh
+      - run: tests/unit.sh
+
+  e2e:
+    needs: unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker version
+      - run: tests/e2e.sh
+      - name: Host networking, if it failed
+        if: failure()
+        run: |
+          lsmod | grep -E 'br_netfilter|nf_conntrack' || true
+          sysctl net.bridge.bridge-nf-call-iptables net.ipv4.ip_forward || true
+          ip route
+          sudo iptables-save
+          sudo nft list ruleset | head -200 || true
